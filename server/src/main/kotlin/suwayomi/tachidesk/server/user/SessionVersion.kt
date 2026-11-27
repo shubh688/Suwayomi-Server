@@ -38,7 +38,8 @@ object SessionVersion {
                 UserAccountTable
                     .selectAll()
                     .where { UserAccountTable.id eq userId }
-                    .singleOrNull()?.get(UserAccountTable.sessionVersion) ?: throw JWTVerificationException("Account no longer exists")
+                    .singleOrNull()
+                    ?.get(UserAccountTable.sessionVersion) ?: throw JWTVerificationException("Account no longer exists")
             }.also { cache.put(userId, it) }
         }
     }

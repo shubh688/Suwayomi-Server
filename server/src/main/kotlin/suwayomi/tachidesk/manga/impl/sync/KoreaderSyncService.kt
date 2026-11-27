@@ -12,6 +12,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
@@ -44,6 +45,7 @@ import suwayomi.tachidesk.manga.model.table.getWithUserData
 import suwayomi.tachidesk.manga.model.table.toDataClass
 import suwayomi.tachidesk.server.settings.userConfig
 import suwayomi.tachidesk.server.settings.value
+import suwayomi.tachidesk.server.user.applyForExistingUser
 import suwayomi.tachidesk.server.util.Platform
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -73,13 +75,20 @@ object KoreaderSyncService {
     private val network: NetworkHelper by injectLazy()
     private val json: Json by injectLazy()
     private val jsonMapper: JsonMapper by injectLazy()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private class UserSync {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val remoteProgress =
+            Cache
+                .Builder<String, KoreaderProgressResponse>()
+                .expireAfterWrite(1.minutes)
+                .build()
+    }
+
+    private val userSyncs = ConcurrentHashMap<Int, UserSync>()
     private val pendingPushes = ConcurrentHashMap<Pair<Int, Int>, Job>()
-    private val remoteProgressCache =
-        Cache
-            .Builder<Pair<Int, String>, KoreaderProgressResponse>()
-            .expireAfterWrite(1.minutes)
-            .build()
+
+    private fun syncFor(userId: Int): UserSync = userSyncs.computeIfAbsent(userId) { UserSync() }
 
     // The strategies that make use of the remote progress
     private val remoteProgressStrategies = setOf(KoreaderSyncConflictStrategy.PROMPT, KoreaderSyncConflictStrategy.KEEP_REMOTE)
@@ -158,7 +167,7 @@ object KoreaderSyncService {
                     .replace("-", "")
                     .uppercase()
             logger.info { "[KOSYNC] Generated new KOSync Device ID for user $userId: $deviceId" }
-            preferences.edit().putString(key(DEVICE_ID_KEY, userId), deviceId).apply()
+            preferences.edit().putString(key(DEVICE_ID_KEY, userId), deviceId).applyForExistingUser(userId)
         }
         return deviceId
     }
@@ -333,7 +342,7 @@ object KoreaderSyncService {
             .putString(key(SERVER_ADDRESS_KEY, userId), serverAddress)
             .putString(key(USERNAME_KEY, userId), username)
             .putString(key(USERKEY_KEY, userId), userkey)
-            .apply()
+            .applyForExistingUser(userId)
     }
 
     private fun clearCredentials(userId: Int) {
@@ -390,6 +399,12 @@ object KoreaderSyncService {
         clearCredentials(userId)
     }
 
+    internal suspend fun removeUser(userId: Int) {
+        clearCredentials(userId)
+        userSyncs.remove(userId)?.let { it.scope.coroutineContext.job.cancelAndJoin() }
+        pendingPushes.keys.removeIf { it.first == userId }
+    }
+
     suspend fun getStatus(userId: Int): KoSyncStatusPayload {
         val (serverAddress, username, userkey) = getCredentials(userId)
 
@@ -416,7 +431,7 @@ object KoreaderSyncService {
     ) {
         pendingPushes.compute(userId to chapterId) { key, pendingPush ->
             pendingPush?.cancel()
-            scope.launch {
+            syncFor(userId).scope.launch {
                 delay(5.seconds)
                 pendingPushes.remove(key, coroutineContext.job)
                 pushProgress(userId, chapterId)
@@ -484,7 +499,7 @@ object KoreaderSyncService {
                     logger.warn { "[KOSYNC PUSH] Failed for chapterId=$chapterId: ${response.code}" }
                 } else {
                     logger.info { "[KOSYNC PUSH] Success for chapterId=$chapterId" }
-                    remoteProgressCache.invalidate(userId to chapterHash)
+                    userSyncs[userId]?.remoteProgress?.invalidate(chapterHash)
                 }
             }
         } catch (e: Exception) {
@@ -583,6 +598,7 @@ object KoreaderSyncService {
         userId: Int,
         chapterIds: List<Int>,
     ): Map<Int, SyncResult> {
+        val sync = syncFor(userId)
         val settings = getSyncSettings(userId)?.takeIf { it.usesRemoteProgress } ?: return emptyMap()
 
         val syncResults = ConcurrentHashMap<Int, SyncResult>()
@@ -590,10 +606,10 @@ object KoreaderSyncService {
         val pulls =
             selectChapters(userId, ChapterTable.id inList chapterIds).mapNotNull { chapter ->
                 val chapterHash = chapter.koreaderHash(settings.checksumMethod) ?: return@mapNotNull null
-                scope.launch {
+                sync.scope.launch {
                     resolveSyncResult(
                         settings,
-                        remoteProgressCache.get(userId to chapterHash) { fetchProgress(settings, chapterHash) },
+                        sync.remoteProgress.get(chapterHash) { fetchProgress(settings, chapterHash) },
                         chapter,
                     )?.let { syncResults[chapter[ChapterTable.id].value] = it }
                 }

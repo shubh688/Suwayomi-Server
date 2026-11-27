@@ -106,9 +106,11 @@ class UserMutationTest : GraphQLTest() {
             val managerSession = Jwt.generateJwt(managerId)
             assertTrue(Jwt.verifyJwt(targetSession.accessToken) is UserType.User)
 
-            val response = deleteUser(targetId, Jwt.verifyJwt(managerSession.accessToken))
+            val manager = Jwt.verifyJwt(managerSession.accessToken)
+            val response = deleteUser(targetId, manager)
             response.assertNoErrors()
             assertEquals("delete-account", response.dataPath("deleteUser", "clientMutationId"))
+            deleteUser(targetId, manager).assertNoErrors()
             transaction {
                 assertEquals(0L, UserAccountTable.selectAll().where { UserAccountTable.id eq targetId }.count())
                 assertEquals(0L, UserPermissionsTable.selectAll().where { UserPermissionsTable.user eq targetId }.count())

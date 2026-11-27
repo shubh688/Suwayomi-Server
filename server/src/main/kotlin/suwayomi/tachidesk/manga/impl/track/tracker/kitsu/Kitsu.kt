@@ -38,6 +38,11 @@ class Kitsu(
             .expireAfterAccess(1.hours)
             .build()
 
+    override fun clearUserCache(userId: Int) {
+        apis.invalidate(userId)
+        interceptors.remove(userId)
+    }
+
     fun interceptor(userId: Int): KitsuInterceptor =
         interceptors.getOrPut(userId) {
             KitsuInterceptor(userId, this)

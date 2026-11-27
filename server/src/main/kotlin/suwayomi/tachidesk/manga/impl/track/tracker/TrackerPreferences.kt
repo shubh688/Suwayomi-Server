@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import io.github.oshai.kotlinlogging.KotlinLogging
 import suwayomi.tachidesk.manga.impl.track.tracker.anilist.Anilist
+import suwayomi.tachidesk.server.user.applyForExistingUser
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
@@ -41,7 +42,7 @@ object TrackerPreferences {
             .putString(trackUsername(userId, sync.id), username)
             .putString(trackPassword(userId, sync.id), password)
             .putBoolean(trackTokenExpired(userId, sync.id), false)
-            .apply()
+            .applyForExistingUser(userId)
     }
 
     fun getTrackToken(
@@ -59,13 +60,13 @@ object TrackerPreferences {
                 .edit()
                 .remove(trackToken(userId, sync.id))
                 .putBoolean(trackTokenExpired(userId, sync.id), false)
-                .apply()
+                .applyForExistingUser(userId)
         } else {
             preferenceStore
                 .edit()
                 .putString(trackToken(userId, sync.id), token)
                 .putBoolean(trackTokenExpired(userId, sync.id), false)
-                .apply()
+                .applyForExistingUser(userId)
         }
     }
 
@@ -76,7 +77,7 @@ object TrackerPreferences {
         preferenceStore
             .edit()
             .putBoolean(trackTokenExpired(userId, sync.id), true)
-            .apply()
+            .applyForExistingUser(userId)
     }
 
     fun getScoreType(
@@ -91,9 +92,18 @@ object TrackerPreferences {
     ) = preferenceStore
         .edit()
         .putString(scoreType(userId, sync.id), scoreType)
-        .apply()
+        .applyForExistingUser(userId)
 
     fun autoUpdateTrack(userId: Int) = preferenceStore.getBoolean("pref_auto_update_manga_sync_$userId", true)
+
+    internal fun removeUser(userId: Int) {
+        val userKey = Regex("""(?:pref_mangasync_(?:username|password)|track_token(?:_expired)?|score_type)_${userId}_[0-9]+""")
+        val editor = preferenceStore.edit().remove("pref_auto_update_manga_sync_$userId")
+        preferenceStore.all.keys
+            .filter(userKey::matches)
+            .forEach(editor::remove)
+        editor.apply()
+    }
 
     fun trackUsername(
         userId: Int,

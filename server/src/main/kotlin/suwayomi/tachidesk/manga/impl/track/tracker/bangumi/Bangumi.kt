@@ -37,6 +37,11 @@ class Bangumi(
             .expireAfterAccess(1.hours)
             .build()
 
+    override fun clearUserCache(userId: Int) {
+        apis.invalidate(userId)
+        interceptors.remove(userId)
+    }
+
     fun interceptor(userId: Int): BangumiInterceptor =
         interceptors.getOrPut(userId) {
             BangumiInterceptor(userId, this)

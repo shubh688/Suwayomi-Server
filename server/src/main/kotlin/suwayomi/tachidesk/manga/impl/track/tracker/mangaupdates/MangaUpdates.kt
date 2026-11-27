@@ -51,6 +51,11 @@ class MangaUpdates(
             .expireAfterAccess(1.hours)
             .build()
 
+    override fun clearUserCache(userId: Int) {
+        apis.invalidate(userId)
+        interceptors.remove(userId)
+    }
+
     fun interceptor(userId: Int): MangaUpdatesInterceptor =
         interceptors.getOrPut(userId) {
             MangaUpdatesInterceptor(userId, this)

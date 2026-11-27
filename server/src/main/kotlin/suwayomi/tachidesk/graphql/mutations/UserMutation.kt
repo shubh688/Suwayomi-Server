@@ -5,6 +5,8 @@ package suwayomi.tachidesk.graphql.mutations
 import com.expediagroup.graphql.generator.annotations.GraphQLDescription
 import com.expediagroup.graphql.generator.annotations.GraphQLIgnore
 import graphql.schema.DataFetchingEnvironment
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.lowerCase
@@ -35,6 +37,7 @@ import suwayomi.tachidesk.server.user.UserCodeService
 import suwayomi.tachidesk.server.user.UserPermission
 import suwayomi.tachidesk.server.user.UserRole
 import suwayomi.tachidesk.server.user.UserType
+import suwayomi.tachidesk.server.user.clearDeletedUserIntegrations
 import java.util.concurrent.CompletableFuture
 import suwayomi.tachidesk.graphql.types.UserType as GqlUserType
 
@@ -378,44 +381,49 @@ class UserMutation {
         @GraphQLIgnore
         role: List<UserRole>,
         input: DeleteUserInput,
-    ): DeleteUserPayload {
-        val targetId = input.userId
-        require(targetId != 1) { "The built-in admin user cannot be deleted" }
-        require(targetId != userId) { "You cannot delete your own account" }
+    ): CompletableFuture<DeleteUserPayload> =
+        future {
+            val targetId = input.userId
+            require(targetId > 0) { "Invalid user ID" }
+            require(targetId != 1) { "The built-in admin user cannot be deleted" }
+            require(targetId != userId) { "You cannot delete your own account" }
 
-        val requestedChapters =
-            transaction {
-                UserAccountTable
-                    .select(UserAccountTable.id)
-                    .where { UserAccountTable.id eq targetId }
-                    .forUpdate()
-                    .singleOrNull() ?: throw IllegalArgumentException("User $targetId not found")
+            val requestedChapters =
+                transaction {
+                    UserAccountTable
+                        .select(UserAccountTable.id)
+                        .where { UserAccountTable.id eq targetId }
+                        .forUpdate()
+                        .singleOrNull() ?: return@transaction null
 
-                if (UserRole.ADMIN !in role) {
-                    val adminRole =
-                        UserRolesTable.select(UserRolesTable.role).where {
-                            (UserRolesTable.user eq targetId) and (UserRolesTable.role eq UserRole.ADMIN.name)
-                        }
-                    require(adminRole.empty()) { "Only administrators can delete another administrator" }
-                }
+                    if (UserRole.ADMIN !in role) {
+                        val adminRole =
+                            UserRolesTable.select(UserRolesTable.role).where {
+                                (UserRolesTable.user eq targetId) and (UserRolesTable.role eq UserRole.ADMIN.name)
+                            }
+                        require(adminRole.empty()) { "Only administrators can delete another administrator" }
+                    }
 
-                val chapters =
-                    ChapterUserTable
-                        .select(ChapterUserTable.chapter)
-                        .where { (ChapterUserTable.user eq targetId) and (ChapterUserTable.isDownloadRequested eq true) }
-                        .map { it[ChapterUserTable.chapter].value }
+                    val chapters =
+                        ChapterUserTable
+                            .select(ChapterUserTable.chapter)
+                            .where { (ChapterUserTable.user eq targetId) and (ChapterUserTable.isDownloadRequested eq true) }
+                            .map { it[ChapterUserTable.chapter].value }
 
-                // Account-owned rows cascade. Codes issued for others also reference the issuer.
-                UserCodeTable.deleteWhere { UserCodeTable.createdBy eq targetId }
-                UserAccountTable.deleteWhere { UserAccountTable.id eq targetId }
-                chapters
+                    // Account-owned rows cascade. Codes issued for others also reference the issuer.
+                    UserCodeTable.deleteWhere { UserCodeTable.createdBy eq targetId }
+                    UserAccountTable.deleteWhere { UserAccountTable.id eq targetId }
+                    chapters
+                } ?: return@future DeleteUserPayload(input.clientMutationId)
+
+            withContext(NonCancellable) {
+                SessionVersion.invalidate(targetId)
+                if (requestedChapters.isNotEmpty()) DownloadManager.dequeue(targetId, requestedChapters)
+                clearDeletedUserIntegrations(targetId)
+                UserSettings.evict(targetId)
             }
-
-        SessionVersion.invalidate(targetId)
-        UserSettings.evict(targetId)
-        if (requestedChapters.isNotEmpty()) DownloadManager.dequeue(targetId, requestedChapters)
-        return DeleteUserPayload(input.clientMutationId)
-    }
+            DeleteUserPayload(input.clientMutationId)
+        }
 
     data class SetPasswordInput(
         val clientMutationId: String? = null,

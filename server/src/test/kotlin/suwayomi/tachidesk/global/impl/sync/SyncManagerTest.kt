@@ -12,7 +12,11 @@ import android.content.Context
 import io.mockk.coEvery
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.or
@@ -27,11 +31,14 @@ import suwayomi.tachidesk.global.model.table.UserAccountTable
 import suwayomi.tachidesk.graphql.types.StartSyncResult
 import suwayomi.tachidesk.manga.impl.backup.proto.models.Backup
 import suwayomi.tachidesk.manga.impl.backup.proto.models.BackupManga
+import suwayomi.tachidesk.manga.impl.track.tracker.TrackerManager
+import suwayomi.tachidesk.manga.impl.track.tracker.TrackerPreferences
 import suwayomi.tachidesk.manga.model.table.MangaTable
 import suwayomi.tachidesk.manga.model.table.MangaUserTable
 import suwayomi.tachidesk.server.settings.userConfig
 import suwayomi.tachidesk.server.settings.userSettings
 import suwayomi.tachidesk.server.settings.value
+import suwayomi.tachidesk.server.user.clearDeletedUserIntegrations
 import suwayomi.tachidesk.test.ApplicationTest
 import suwayomi.tachidesk.test.clearTables
 import suwayomi.tachidesk.test.createLibraryManga
@@ -40,6 +47,7 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
@@ -47,6 +55,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Tests for the per-user [SyncManager].
@@ -197,6 +206,70 @@ class SyncManagerTest : ApplicationTest() {
         assertEquals(0L, syncPreferences.getLong("last_sync_timestamp_$userId", 0L))
         // User B's sync state is untouched
         assertSame(stateB, SyncManager.syncStates.getValue(userId2))
+    }
+
+    @Test
+    fun deletingAnAccountClearsOnlyItsIntegrationCredentialsAndSyncData() =
+        runTest {
+            val app = Injekt.get<Application>()
+            val koReader = app.getSharedPreferences("koreader_sync", Context.MODE_PRIVATE)
+            val tracker = app.getSharedPreferences("tracker", Context.MODE_PRIVATE)
+            for (id in listOf(userId, userId2)) {
+                koReader.edit().putString("user_key_$id", "fixture").apply()
+                tracker.edit().putString("track_token_${id}_7", "fixture").apply()
+                syncPreferences.edit().putStringSet("pending_deleted_chapter_keys_$id", setOf("fixture")).apply()
+            }
+            val targetInterceptor = TrackerManager.mangaUpdates.interceptor(userId)
+            val otherInterceptor = TrackerManager.mangaUpdates.interceptor(userId2)
+            try {
+                transaction { UserAccountTable.deleteWhere { UserAccountTable.id eq userId } }
+                clearDeletedUserIntegrations(userId)
+                clearDeletedUserIntegrations(userId)
+                TrackerPreferences.setTrackToken(userId, TrackerManager.mangaUpdates, "late-refresh")
+
+                assertFalse(koReader.contains("user_key_$userId"))
+                assertFalse(tracker.contains("track_token_${userId}_7"))
+                assertTrue(SyncYomiSyncService.pendingDeletedChapters(userId).isEmpty())
+                assertNotSame(targetInterceptor, TrackerManager.mangaUpdates.interceptor(userId))
+                assertEquals("fixture", koReader.getString("user_key_$userId2", null))
+                assertEquals("fixture", tracker.getString("track_token_${userId2}_7", null))
+                assertEquals(setOf("fixture"), SyncYomiSyncService.pendingDeletedChapters(userId2))
+                assertSame(otherInterceptor, TrackerManager.mangaUpdates.interceptor(userId2))
+            } finally {
+                koReader.edit().remove("user_key_$userId2").apply()
+                tracker.edit().remove("track_token_${userId2}_7").apply()
+                syncPreferences.edit().remove("pending_deleted_chapter_keys_$userId2").apply()
+            }
+        }
+
+    @Test
+    fun deletingAnAccountCancelsItsActiveSync() {
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        userSettings.set(userId, userConfig.syncYomiEnabled, true)
+        mockkObject(SyncYomiSyncService)
+        try {
+            coEvery { SyncYomiSyncService.doSync(eq(userId), any(), any(), any(), any()) } coAnswers {
+                started.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    cancelled.complete(Unit)
+                }
+            }
+            assertEquals(StartSyncResult.SUCCESS, SyncManager.startSync(userId))
+            runBlocking {
+                withTimeout(10.seconds) {
+                    started.await()
+                    transaction { UserAccountTable.deleteWhere { UserAccountTable.id eq userId } }
+                    SyncManager.removeUser(userId)
+                    assertTrue(cancelled.isCompleted)
+                    assertFalse(SyncManager.syncStates.containsKey(userId))
+                }
+            }
+        } finally {
+            unmockkObject(SyncYomiSyncService)
+        }
     }
 
     @Test

@@ -3,17 +3,20 @@ package suwayomi.tachidesk.global.impl.sync
 import android.app.Application
 import android.content.Context
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
@@ -82,8 +85,8 @@ object SyncManager {
     // userId -> StateFlow<SyncState?>
     val syncStates = ConcurrentHashMap<Int, MutableStateFlow<SyncState?>>()
 
-    // Per-user sync mutexes (so concurrent syncs for different users are not serialized against each other)
-    private val syncMutexes = ConcurrentHashMap<Int, Mutex>()
+    // Retain the active job so account removal can stop a sync before discarding its preferences.
+    private val syncJobs = ConcurrentHashMap<Int, Job>()
 
     // Users whose sync config has been subscribed to
     private val subscribedUsers = ConcurrentHashMap.newKeySet<Int>()
@@ -110,8 +113,7 @@ object SyncManager {
 
     fun scheduleSyncTask() {
         // Subscribe to the sync config of all existing users
-        val userIds = transaction { UserAccountTable.selectAll().map { it[UserAccountTable.id].value } }
-        userIds.forEach { userId -> subscribeToUserSyncConfig(userId) }
+        checkForNewUsers()
 
         // Periodically pick up newly created users (and clean up deleted ones)
         HAScheduler.schedule(
@@ -122,27 +124,45 @@ object SyncManager {
         )
     }
 
+    @Synchronized
     internal fun checkForNewUsers() {
         val userIds = transaction { UserAccountTable.selectAll().map { it[UserAccountTable.id].value }.toSet() }
 
         userIds.forEach { userId -> subscribeToUserSyncConfig(userId) }
 
         // Clean up per-user state for users that no longer exist
-        (subscribedUsers + userConfigSubscriptions.keys + scheduledSyncTasks.keys + syncStates.keys + syncMutexes.keys)
+        (subscribedUsers + userConfigSubscriptions.keys + scheduledSyncTasks.keys + syncStates.keys + syncJobs.keys)
             .filter { userId -> userId !in userIds }
             .toSet()
-            .forEach { userId -> unsubscribeFromUserSyncConfig(userId) }
+            .forEach { userId ->
+                val job = stopUserSync(userId)
+                if (job == null) {
+                    clearUserSyncState(userId)
+                } else {
+                    job.invokeOnCompletion { clearUserSyncState(userId) }
+                }
+            }
     }
 
     /**
      * Remove all per-user sync state for a user that no longer exists.
      */
-    private fun unsubscribeFromUserSyncConfig(userId: Int) {
+    @Synchronized
+    private fun stopUserSync(userId: Int): Job? {
         subscribedUsers.remove(userId)
         userConfigSubscriptions.remove(userId)?.cancel()
         scheduledSyncTasks.remove(userId)?.let { HAScheduler.deschedule(it.first) }
+        return syncJobs[userId]?.also { it.cancel() }
+    }
+
+    internal suspend fun removeUser(userId: Int) {
+        stopUserSync(userId)?.join()
+        clearUserSyncState(userId)
+    }
+
+    private fun clearUserSyncState(userId: Int) {
         syncStates.remove(userId)
-        syncMutexes.remove(userId)
+        SyncYomiSyncService.removeUserPreferences(userId)
         syncPreferences
             .edit()
             .remove("last_sync_timestamp_$userId")
@@ -172,11 +192,13 @@ object SyncManager {
             }
     }
 
+    @Synchronized
     private fun rescheduleUserSync(
         userId: Int,
         enabled: Boolean,
         interval: Duration,
     ) {
+        if (userId !in subscribedUsers) return
         val shouldSchedule = enabled && interval > 0.seconds
         val existing = scheduledSyncTasks[userId]
 
@@ -221,13 +243,7 @@ object SyncManager {
 
             val taskId =
                 HAScheduler.schedule(
-                    {
-                        startSync(userId, periodic = true)
-                        syncPreferences
-                            .edit()
-                            .putLong("last_scheduled_sync_$userId", Clock.System.now().toEpochMilliseconds())
-                            .apply()
-                    },
+                    { runScheduledSync(userId) },
                     interval = interval.inWholeMilliseconds,
                     delay = delay.inWholeMilliseconds,
                     name = "sync-user-$userId",
@@ -236,48 +252,42 @@ object SyncManager {
         }
     }
 
+    @Synchronized
+    private fun runScheduledSync(userId: Int) {
+        if (userId !in subscribedUsers) return
+        startSync(userId, periodic = true)
+        syncPreferences.edit().putLong("last_scheduled_sync_$userId", Clock.System.now().toEpochMilliseconds()).apply()
+    }
+
     @OptIn(DelicateCoroutinesApi::class)
     fun startSync(
         userId: Int,
         periodic: Boolean = false,
     ): StartSyncResult {
-        if (!userConfig.syncYomiEnabled.value(userId)) {
-            return StartSyncResult.SYNC_DISABLED
-        }
-
-        val userMutex = syncMutexes.getOrPut(userId) { Mutex() }
-        if (!userMutex.tryLock()) {
-            return StartSyncResult.SYNC_IN_PROGRESS
-        }
-
-        GlobalScope.launch {
-            try {
-                syncData(userId, periodic)
-            } finally {
-                userMutex.unlock()
-            }
-        }
-
-        return StartSyncResult.SUCCESS
+        val (_, started) = getOrStartSync(GlobalScope, userId, periodic) ?: return StartSyncResult.SYNC_DISABLED
+        return if (started) StartSyncResult.SUCCESS else StartSyncResult.SYNC_IN_PROGRESS
     }
 
     suspend fun ensureSync(userId: Int) {
-        if (!userConfig.syncYomiEnabled.value(userId)) {
-            return
+        coroutineScope {
+            getOrStartSync(this, userId, periodic = false)?.first?.join()
         }
+    }
 
-        val userMutex = syncMutexes.getOrPut(userId) { Mutex() }
-        if (userMutex.tryLock()) {
-            // there is no ongoing sync for this user, so start one
-            try {
-                syncData(userId)
-            } finally {
-                userMutex.unlock()
-            }
-        } else {
-            // wait for the ongoing sync to finish
-            userMutex.withLock {}
-        }
+    @Synchronized
+    private fun getOrStartSync(
+        scope: CoroutineScope,
+        userId: Int,
+        periodic: Boolean,
+    ): Pair<Job, Boolean>? {
+        if (!userConfig.syncYomiEnabled.value(userId)) return null
+        if (transaction { UserAccountTable.select(UserAccountTable.id).where { UserAccountTable.id eq userId }.empty() }) return null
+        syncJobs[userId]?.let { return it to false }
+        val job = scope.launch(start = CoroutineStart.LAZY) { syncData(userId, periodic) }
+        syncJobs[userId] = job
+        job.invokeOnCompletion { syncJobs.remove(userId, job) }
+        job.start()
+        return job to true
     }
 
     private suspend fun syncData(
@@ -449,6 +459,7 @@ object SyncManager {
                     backup = newSyncData,
                     flags = backupFlags,
                     syncMode = syncMode,
+                    scope = CoroutineScope(currentCoroutineContext()),
                 )
             setLastSyncState(userId, SyncState.Restoring(startInstant, restoreId))
 
@@ -465,6 +476,8 @@ object SyncManager {
 
             // update the sync timestamp
             finishWithSuccess(userId, startInstant, periodic, pushedAt = startInstant)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
             logger.error { "Error syncing: ${e.message}" }
             finishWithError(userId, startInstant, "${e::class.qualifiedName}: ${e.message}", periodic)

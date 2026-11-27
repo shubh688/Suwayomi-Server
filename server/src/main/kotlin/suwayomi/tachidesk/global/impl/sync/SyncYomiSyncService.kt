@@ -80,6 +80,24 @@ object SyncYomiSyncService {
     private val fullSyncInterval = 24.hours
     private val pendingDeletionsLock = Any()
 
+    internal fun removeUserPreferences(userId: Int) {
+        synchronized(pendingDeletionsLock) {
+            val editor = syncPreferences.edit()
+            listOf(
+                "last_sync_etag",
+                PREF_DEVICE_ID,
+                PREF_CURSOR,
+                PREF_FULL_REQUESTED,
+                PREF_LAST_FULL_SYNC,
+                PREF_PENDING_DELETED_CATEGORIES,
+                PREF_PENDING_DELETED_CHAPTERS,
+                PREF_V2_PROBED_HOST,
+                PREF_V2_SUPPORTED,
+            ).forEach { editor.remove("${it}_$userId") }
+            editor.apply()
+        }
+    }
+
     @Serializable
     private enum class SyncEventStatus {
         SYNC_STARTED,
@@ -291,8 +309,8 @@ object SyncYomiSyncService {
         addedKeys: Collection<String>,
     ) {
         if (removedKeys.isEmpty() && addedKeys.isEmpty()) return
-        val userIds = transaction { UserAccountTable.selectAll().map { it[UserAccountTable.id].value } }
         synchronized(pendingDeletionsLock) {
+            val userIds = transaction { UserAccountTable.selectAll().map { it[UserAccountTable.id].value } }
             val editor = syncPreferences.edit()
             userIds.forEach { userId ->
                 val pending = pendingDeletedChapters(userId)

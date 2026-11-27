@@ -96,6 +96,8 @@ abstract class Tracker(
         password: String,
     )
 
+    internal abstract fun clearUserCache(userId: Int)
+
     open suspend fun logout(userId: Int) {
         trackPreferences.setTrackCredentials(userId, this, "", "")
     }

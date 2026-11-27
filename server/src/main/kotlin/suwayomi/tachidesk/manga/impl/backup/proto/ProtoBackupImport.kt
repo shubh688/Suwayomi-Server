@@ -9,11 +9,11 @@ package suwayomi.tachidesk.manga.impl.backup.proto
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -132,13 +132,14 @@ object ProtoBackupImport : ProtoBackupBase() {
         backup: Backup,
         flags: BackupFlags,
         syncMode: SyncRestoreMode = SyncRestoreMode.NONE,
-    ): String = queueRestore(userId, flags, syncMode) { backup }
+        scope: CoroutineScope = this.scope,
+    ): String = queueRestore(userId, flags, syncMode, scope) { backup }
 
-    @OptIn(DelicateCoroutinesApi::class)
     private fun queueRestore(
         userId: Int,
         flags: BackupFlags,
         syncMode: SyncRestoreMode,
+        scope: CoroutineScope = this.scope,
         load: () -> Backup,
     ): String {
         val restoreId = System.currentTimeMillis().toString()
@@ -147,7 +148,7 @@ object ProtoBackupImport : ProtoBackupBase() {
 
         updateRestoreState(restoreId, BackupRestoreState.Idle)
 
-        GlobalScope.launch {
+        scope.launch {
             runRestore(userId, restoreId, flags, syncMode, load)
         }
 
@@ -242,7 +243,7 @@ object ProtoBackupImport : ProtoBackupBase() {
         return parser.decodeFromByteArray(Backup.serializer(), bytes)
     }
 
-    private fun performRestore(
+    private suspend fun performRestore(
         userId: Int,
         id: String,
         backup: Backup,
@@ -307,6 +308,7 @@ object ProtoBackupImport : ProtoBackupBase() {
         // Restore individual manga
         if (flags.includeManga) {
             backup.backupManga.forEachIndexed { index, manga ->
+                currentCoroutineContext().ensureActive()
                 updateRestoreState(
                     id,
                     BackupRestoreState.RestoringManga(

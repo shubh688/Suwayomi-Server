@@ -33,6 +33,13 @@ class MangaBaka(
     private val loginCodes = ConcurrentHashMap<Int, String>()
     private val logger = KotlinLogging.logger {}
 
+    override fun clearUserCache(userId: Int) {
+        apis.invalidate(userId)
+        interceptors.remove(userId)
+        loginCodes.remove(userId)
+        loginMutexes.remove(userId)
+    }
+
     fun interceptor(userId: Int): MangaBakaInterceptor =
         interceptors.getOrPut(userId) {
             MangaBakaInterceptor(userId, this)
