@@ -401,7 +401,11 @@ object KoreaderSyncService {
 
     internal suspend fun removeUser(userId: Int) {
         clearCredentials(userId)
-        userSyncs.remove(userId)?.let { it.scope.coroutineContext.job.cancelAndJoin() }
+        val sync = userSyncs.remove(userId)
+        if (sync != null) {
+            val job = sync.scope.coroutineContext.job
+            job.cancelAndJoin()
+        }
         pendingPushes.keys.removeIf { it.first == userId }
     }
 

@@ -49,6 +49,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 object ProtoBackupImport : ProtoBackupBase() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val restoreScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val logger = KotlinLogging.logger {}
 
@@ -125,21 +126,21 @@ object ProtoBackupImport : ProtoBackupBase() {
         sourceStream: InputStream,
         flags: BackupFlags,
         syncMode: SyncRestoreMode = SyncRestoreMode.NONE,
-    ): String = queueRestore(userId, flags, syncMode) { decode(sourceStream, syncMode) }
+    ): String = queueRestore(userId, flags, syncMode, restoreScope) { decode(sourceStream, syncMode) }
 
     fun restore(
         userId: Int,
         backup: Backup,
         flags: BackupFlags,
         syncMode: SyncRestoreMode = SyncRestoreMode.NONE,
-        scope: CoroutineScope = this.scope,
+        scope: CoroutineScope = restoreScope,
     ): String = queueRestore(userId, flags, syncMode, scope) { backup }
 
     private fun queueRestore(
         userId: Int,
         flags: BackupFlags,
         syncMode: SyncRestoreMode,
-        scope: CoroutineScope = this.scope,
+        scope: CoroutineScope,
         load: () -> Backup,
     ): String {
         val restoreId = System.currentTimeMillis().toString()
