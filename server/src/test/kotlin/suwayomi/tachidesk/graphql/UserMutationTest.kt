@@ -14,9 +14,14 @@ import org.junit.jupiter.api.AfterEach
 import suwayomi.tachidesk.global.impl.util.Bcrypt
 import suwayomi.tachidesk.global.impl.util.Jwt
 import suwayomi.tachidesk.global.model.table.UserAccountTable
+import suwayomi.tachidesk.global.model.table.UserCodePermissionsTable
 import suwayomi.tachidesk.global.model.table.UserCodeTable
 import suwayomi.tachidesk.global.model.table.UserPermissionsTable
 import suwayomi.tachidesk.global.model.table.UserRolesTable
+import suwayomi.tachidesk.manga.model.table.ChapterTable
+import suwayomi.tachidesk.manga.model.table.ChapterUserTable
+import suwayomi.tachidesk.manga.model.table.MangaTable
+import suwayomi.tachidesk.manga.model.table.MangaUserTable
 import suwayomi.tachidesk.server.user.SessionVersion
 import suwayomi.tachidesk.server.user.UserCodePurpose
 import suwayomi.tachidesk.server.user.UserCodeService
@@ -24,15 +29,151 @@ import suwayomi.tachidesk.server.user.UserPermission
 import suwayomi.tachidesk.server.user.UserRole
 import suwayomi.tachidesk.server.user.UserType
 import suwayomi.tachidesk.test.GraphQLTest
+import suwayomi.tachidesk.test.createChapters
+import suwayomi.tachidesk.test.createLibraryManga
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class UserMutationTest : GraphQLTest() {
     private val visitor: UserType = UserType.Visitor
+
+    private fun deleteUser(
+        userId: Int,
+        actor: UserType = admin,
+    ): GraphQLResponse<*> =
+        graphql(
+            """
+            mutation(${'$'}input: DeleteUserInput!) {
+                deleteUser(input: ${'$'}input) { clientMutationId }
+            }
+            """.trimIndent(),
+            mapOf("input" to mapOf("userId" to userId, "clientMutationId" to "delete-account")),
+            user = actor,
+        )
+
+    @Test
+    fun deleteUserChecksPermissionAndProtectsSelfAndAdminAccounts() {
+        val managerPermissions = listOf(UserPermission.MANAGE_USERS)
+        val managerId = UserCodeService.createUser("manager", "password", managerPermissions)
+        val manager = UserType.User(managerId, managerPermissions)
+        val regularId = createTestUser("regular")
+        val otherAdmin = createTestUser("other-admin")
+        transaction {
+            UserRolesTable.insert {
+                it[user] = otherAdmin
+                it[role] = UserRole.ADMIN.name
+            }
+        }
+
+        deleteUser(regularId, visitor).assertHasError()
+        deleteUser(managerId, UserType.User(regularId, emptyList())).assertForbidden()
+        deleteUser(managerId, manager).assertHasError()
+        deleteUser(otherAdmin, manager).assertHasError()
+        deleteUser(1, UserType.Admin(otherAdmin)).assertHasError()
+        deleteUser(otherAdmin, UserType.Admin(otherAdmin)).assertHasError()
+
+        transaction {
+            listOf(1, regularId, managerId, otherAdmin).forEach { protectedId ->
+                assertEquals(1L, UserAccountTable.selectAll().where { UserAccountTable.id eq protectedId }.count())
+            }
+        }
+
+        deleteUser(otherAdmin).assertNoErrors()
+        transaction {
+            assertEquals(0L, UserAccountTable.selectAll().where { UserAccountTable.id eq otherAdmin }.count())
+        }
+    }
+
+    @Test
+    fun managerDeletesAccountGrantsCodesAndActiveSessions() =
+        runTest {
+            val managerPermissions = listOf(UserPermission.MANAGE_USERS)
+            val managerId = UserCodeService.createUser("manager", "password", managerPermissions)
+            val targetId = UserCodeService.createUser("target", "password", listOf(UserPermission.DOWNLOAD_CHAPTERS))
+            val (recoveryCode, _) = createRecoveryCodeFor(targetId)
+            val issuedCode = UserCodeService.createRegistrationCode(targetId, listOf(UserPermission.DOWNLOAD_CHAPTERS)).code
+            val issuedCodeId =
+                transaction {
+                    UserCodeTable.selectAll().where { UserCodeTable.createdBy eq targetId }.single()[UserCodeTable.id]
+                }
+            val (unrelatedCode, _) = createRegistrationCode()
+            val targetSession = Jwt.generateJwt(targetId)
+            val managerSession = Jwt.generateJwt(managerId)
+            assertTrue(Jwt.verifyJwt(targetSession.accessToken) is UserType.User)
+
+            val response = deleteUser(targetId, Jwt.verifyJwt(managerSession.accessToken))
+            response.assertNoErrors()
+            assertEquals("delete-account", response.dataPath("deleteUser", "clientMutationId"))
+            transaction {
+                assertEquals(0L, UserAccountTable.selectAll().where { UserAccountTable.id eq targetId }.count())
+                assertEquals(0L, UserPermissionsTable.selectAll().where { UserPermissionsTable.user eq targetId }.count())
+                assertEquals(0L, UserRolesTable.selectAll().where { UserRolesTable.user eq targetId }.count())
+                assertEquals(0L, UserCodeTable.selectAll().where { UserCodeTable.user eq targetId }.count())
+                assertEquals(0L, UserCodeTable.selectAll().where { UserCodeTable.createdBy eq targetId }.count())
+                assertEquals(
+                    0L,
+                    UserCodePermissionsTable.selectAll().where { UserCodePermissionsTable.userCode eq issuedCodeId }.count(),
+                )
+            }
+            assertEquals(UserType.Visitor, Jwt.verifyJwt(targetSession.accessToken))
+            assertFails { Jwt.refreshJwt(targetSession.refreshToken) }
+            assertTrue(Jwt.verifyJwt(Jwt.refreshJwt(managerSession.refreshToken)) is UserType.User)
+            login("target", "password").assertHasError()
+            redeemRecoveryCode(recoveryCode, "newpassword").assertHasError()
+            redeemRegistrationCode(issuedCode, "newuser", "password").assertHasError()
+            redeemRegistrationCode(unrelatedCode, "newuser", "password").assertNoErrors()
+        }
+
+    @Test
+    fun deleteUserPreservesAnotherUsersLibraryAndSharedDownload() {
+        val targetId = createTestUser("target")
+        val mangaId = createLibraryManga("shared-deletion-test")
+        try {
+            createChapters(mangaId, 1, read = true)
+            val chapterId =
+                transaction {
+                    val chapterId = ChapterTable.selectAll().where { ChapterTable.manga eq mangaId }.single()[ChapterTable.id]
+                    MangaUserTable.insert {
+                        it[manga] = mangaId
+                        it[user] = targetId
+                        it[inLibrary] = true
+                    }
+                    ChapterTable.update({ ChapterTable.id eq chapterId }) { it[isDownloaded] = true }
+                    ChapterUserTable.update({ ChapterUserTable.chapter eq chapterId }) {
+                        it[isDownloaded] = true
+                        it[isDownloadRequested] = true
+                    }
+                    ChapterUserTable.insert {
+                        it[chapter] = chapterId
+                        it[user] = targetId
+                        it[isDownloaded] = true
+                        it[isDownloadRequested] = true
+                    }
+                    chapterId
+                }
+
+            deleteUser(targetId).assertNoErrors()
+
+            transaction {
+                val libraryEntry = MangaUserTable.selectAll().where { MangaUserTable.manga eq mangaId }.single()
+                assertEquals(1, libraryEntry[MangaUserTable.user].value)
+                assertTrue(libraryEntry[MangaUserTable.inLibrary])
+                val survivor = ChapterUserTable.selectAll().where { ChapterUserTable.chapter eq chapterId }.single()
+                assertEquals(1, survivor[ChapterUserTable.user].value)
+                assertTrue(survivor[ChapterUserTable.isDownloaded])
+                assertTrue(survivor[ChapterUserTable.isDownloadRequested])
+                assertTrue(survivor[ChapterUserTable.isRead])
+                assertTrue(ChapterTable.selectAll().where { ChapterTable.id eq chapterId }.single()[ChapterTable.isDownloaded])
+            }
+        } finally {
+            transaction { MangaTable.deleteWhere { MangaTable.id eq mangaId } }
+        }
+    }
 
     /**
      * Set the admin user (id 1) credentials in the database and enable multi-user mode so that
@@ -793,8 +934,8 @@ class UserMutationTest : GraphQLTest() {
                 it[UserAccountTable.username] = "admin"
                 it[UserAccountTable.password] = Bcrypt.encryptPassword("password")
             }
-            UserAccountTable.deleteWhere { UserAccountTable.id neq 1 }
             UserCodeTable.deleteAll()
+            UserAccountTable.deleteWhere { UserAccountTable.id neq 1 }
         }
     }
 }
