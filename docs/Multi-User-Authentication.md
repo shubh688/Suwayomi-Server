@@ -76,7 +76,7 @@ Accounts are granted fine-grained permissions. The `ADMIN` role (user `1`) bypas
 | `UNINSTALL_EXTENSIONS` | Uninstalling extensions |
 | `DOWNLOAD_CHAPTERS` | Enqueueing chapter downloads |
 | `MANAGE_SETTINGS` | Reading (real values) / writing global server settings; including server settings in backup exports and applying them on backup restore |
-| `MANAGE_USERS` | Registering users, listing users, granting/revoking permissions, setting roles, issuing user codes |
+| `MANAGE_USERS` | Registering, listing and deleting users, granting/revoking permissions, setting roles, issuing user codes |
 | `MANAGE_EXTENSION_STORES` | Adding/removing extension stores |
 | `MANAGE_SOURCE_PREFERENCES` | Modifying global ConfigurableSource preferences |
 | `MANAGE_CACHE` | Clearing cached images and webview cookies/cache |
@@ -100,6 +100,14 @@ An admin can change an account's permissions and role with `updateUser` (require
 - `role` (non-null) replaces the account's single role (`USER` or `ADMIN`). The `VISITOR` role cannot be granted, and user `1` cannot be modified.
 
 Note: permission and role changes take effect at the target account's next access-token refresh (up to `jwtTokenExpiry`), because the claims are embedded in the JWT.
+
+### Deleting an account
+
+Accounts with `MANAGE_USERS` can call `deleteUser(input: { userId: ... })`. Only an administrator can delete another administrator. The server protects the built-in administrator (user `1`) and the caller's own account.
+
+Deletion is permanent. It removes the account, its library membership, reading progress, settings, download requests, and codes issued to or by that account. Its access and refresh tokens stop working. The server cancels the account's sync jobs and clears its local tracker and KOReader credentials.
+
+Other accounts keep their library entries, reading progress and download requests. Previously downloaded chapter files and existing backup files stay on disk. Repeating the mutation for an account that has already been deleted succeeds.
 
 ## Session invalidation
 
