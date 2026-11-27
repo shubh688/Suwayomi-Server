@@ -37,6 +37,7 @@ import suwayomi.tachidesk.server.user.UserCodeService
 import suwayomi.tachidesk.server.user.UserPermission
 import suwayomi.tachidesk.server.user.UserRole
 import suwayomi.tachidesk.server.user.UserType
+import suwayomi.tachidesk.server.user.UserWebSockets
 import suwayomi.tachidesk.server.user.clearDeletedUserIntegrations
 import java.util.concurrent.CompletableFuture
 import suwayomi.tachidesk.graphql.types.UserType as GqlUserType
@@ -418,6 +419,7 @@ class UserMutation {
 
             withContext(NonCancellable) {
                 SessionVersion.invalidate(targetId)
+                UserWebSockets.closeForUser(targetId)
                 if (requestedChapters.isNotEmpty()) DownloadManager.dequeue(targetId, requestedChapters)
                 clearDeletedUserIntegrations(targetId)
                 UserSettings.evict(targetId)

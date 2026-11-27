@@ -105,7 +105,7 @@ Note: permission and role changes take effect at the target account's next acces
 
 Accounts with `MANAGE_USERS` can call `deleteUser(input: { userId: ... })`. Only an administrator can delete another administrator. The server protects the built-in administrator (user `1`) and the caller's own account.
 
-Deletion is permanent. It removes the account, its library membership, reading progress, settings, download requests, and codes issued to or by that account. Its access and refresh tokens stop working. The server cancels the account's sync jobs and clears its local tracker and KOReader credentials.
+Deletion is permanent. It removes the account, its library membership, reading progress, settings, download requests, and codes issued to or by that account. Its access and refresh tokens stop working, and the server closes its authenticated WebSocket connections. The server cancels the account's sync jobs and clears its local tracker and KOReader credentials.
 
 Other accounts keep their library entries, reading progress and download requests. Previously downloaded chapter files and existing backup files stay on disk. Repeating the mutation for an account that has already been deleted succeeds.
 

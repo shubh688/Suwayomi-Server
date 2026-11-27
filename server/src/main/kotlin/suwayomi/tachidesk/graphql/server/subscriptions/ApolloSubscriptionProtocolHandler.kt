@@ -15,7 +15,6 @@ import io.javalin.websocket.WsContext
 import io.javalin.websocket.WsMessageContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -37,6 +36,7 @@ import suwayomi.tachidesk.graphql.server.toGraphQLContext
 import suwayomi.tachidesk.server.JavalinSetup.Attribute
 import suwayomi.tachidesk.server.JavalinSetup.getAttributeOrSet
 import suwayomi.tachidesk.server.user.UserType
+import suwayomi.tachidesk.server.user.UserWebSockets
 import suwayomi.tachidesk.server.user.getUserFromToken
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.module.kotlin.convertValue
@@ -84,10 +84,10 @@ class ApolloSubscriptionProtocolHandler(
             when (operationMessage.type) {
                 GQL_CONNECTION_INIT.type -> onInit(operationMessage, context)
                 GQL_SUBSCRIBE.type -> startSubscription(operationMessage, context)
-                GQL_COMPLETE.type -> onComplete(operationMessage)
+                GQL_COMPLETE.type -> onComplete(context, operationMessage)
                 GQL_PING.type -> onPing()
                 GQL_PONG.type -> emptyFlow()
-                else -> onUnknownOperation(operationMessage)
+                else -> onUnknownOperation(context, operationMessage)
             }
         } catch (exception: Exception) {
             onException(exception)
@@ -115,7 +115,7 @@ class ApolloSubscriptionProtocolHandler(
             return flowOf(basicConnectionErrorMessage)
         }
 
-        if (sessionState.doesOperationExist(operationMessage)) {
+        if (sessionState.doesOperationExist(context.session, operationMessage)) {
             sessionState.terminateSession(context, CloseStatus(4409, "Subscriber for ${operationMessage.id} already exists"))
             logger.info { "Already subscribed to operation ${operationMessage.id} for session ${context.sessionId()}" }
             return emptyFlow()
@@ -139,12 +139,12 @@ class ApolloSubscriptionProtocolHandler(
                     } else {
                         SubscriptionOperationMessage(type = GQL_NEXT.type, id = operationMessage.id, payload = it)
                     }
-                }.onCompletion { if (it == null) emitAll(onComplete(operationMessage)) }
-                .onStart { sessionState.saveOperation(context, operationMessage, currentCoroutineContext().job) }
+                }.onCompletion { if (it == null) sessionState.completeOperation(context.session, operationMessage) }
+                .onStart { sessionState.saveOperation(context.session, operationMessage, currentCoroutineContext().job) }
         } catch (exception: Exception) {
             logger.error(exception) { "Error running graphql subscription" }
             // Do not terminate the session, just stop the operation messages
-            sessionState.completeOperation(operationMessage)
+            sessionState.completeOperation(context.session, operationMessage)
             return flowOf(SubscriptionOperationMessage(type = GQL_ERROR.type, id = operationMessage.id))
         }
     }
@@ -164,6 +164,7 @@ class ApolloSubscriptionProtocolHandler(
                 runBlocking { getUserFromToken(token) }
             }
 
+        if (!UserWebSockets.register(context.session, user)) return emptyFlow()
         saveContext(user, context)
         return flowOf(acknowledgeMessage)
     }
@@ -181,24 +182,28 @@ class ApolloSubscriptionProtocolHandler(
         }
     }
 
-    /**
-     * Called with the publisher has completed on its own.
-     */
-    private fun onComplete(operationMessage: SubscriptionOperationMessage): Flow<SubscriptionOperationMessage> =
-        sessionState.completeOperation(operationMessage)
+    private fun onComplete(
+        context: WsContext,
+        operationMessage: SubscriptionOperationMessage,
+    ): Flow<SubscriptionOperationMessage> {
+        sessionState.completeOperation(context.session, operationMessage)
+        return emptyFlow()
+    }
 
     private fun onPing(): Flow<SubscriptionOperationMessage> = flowOf(pongMessage)
 
     private fun onDisconnect(context: WsContext): Flow<SubscriptionOperationMessage> {
         logger.debug { "Session \"${context.sessionId()}\" disconnected" }
-        sessionState.terminateSession(context, CloseStatus(1000, "Normal Closure"))
+        sessionState.releaseSession(context.session)
         return emptyFlow()
     }
 
-    private fun onUnknownOperation(operationMessage: SubscriptionOperationMessage): Flow<SubscriptionOperationMessage> {
+    private fun onUnknownOperation(
+        context: WsContext,
+        operationMessage: SubscriptionOperationMessage,
+    ): Flow<SubscriptionOperationMessage> {
         logger.error { "Unknown subscription operation $operationMessage" }
-        sessionState.completeOperation(operationMessage)
-        return emptyFlow()
+        return onComplete(context, operationMessage)
     }
 
     private fun onException(exception: Exception): Flow<SubscriptionOperationMessage> {

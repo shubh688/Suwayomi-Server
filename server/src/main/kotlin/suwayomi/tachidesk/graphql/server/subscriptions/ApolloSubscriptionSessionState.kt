@@ -10,74 +10,61 @@ package suwayomi.tachidesk.graphql.server.subscriptions
 import graphql.GraphQLContext
 import io.javalin.websocket.WsContext
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.onCompletion
+import org.eclipse.jetty.websocket.api.Session
 import org.eclipse.jetty.websocket.core.CloseStatus
 import suwayomi.tachidesk.graphql.server.toGraphQLContext
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 
 internal class ApolloSubscriptionSessionState {
-    // Operations are saved by web socket session id, then operation id
-    internal val activeOperations = ConcurrentHashMap<String, Job>()
+    // Operation IDs are unique within a connection in graphql-transport-ws.
+    private val activeOperations = mutableMapOf<Session, MutableMap<String, Job>>()
 
-    // The graphQL context is saved by web socket session id
-    private val cachedGraphQLContext = ConcurrentHashMap<String, GraphQLContext>()
-
-    private val sessionToOperationId = ConcurrentHashMap<String, CopyOnWriteArrayList<String>>()
+    private val cachedGraphQLContext = ConcurrentHashMap<Session, GraphQLContext>()
 
     /**
      * Save the context created from the factory and possibly updated in the onConnect hook.
      * This allows us to include some initial state to be used when handling all the messages.
-     * This will be removed in [terminateSession].
+     * This will be removed in [releaseSession].
      */
+    @Synchronized
     fun saveContext(
         context: WsContext,
         graphQLContext: GraphQLContext,
     ) {
-        cachedGraphQLContext[context.sessionId()] = graphQLContext
+        if (context.session.isOpen) cachedGraphQLContext[context.session] = graphQLContext
     }
 
     /**
      * Return the graphQL context for this session.
      */
     fun getGraphQLContext(context: WsContext): GraphQLContext =
-        cachedGraphQLContext[context.sessionId()] ?: emptyMap<Any, Any>().toGraphQLContext()
+        cachedGraphQLContext[context.session] ?: emptyMap<Any, Any>().toGraphQLContext()
 
     /**
      * Save the operation that is sending data to the client.
      * This will override values without cancelling the subscription so it is the responsibility of the consumer to cancel.
-     * These messages will be stopped on [stopOperation].
+     * These messages will be stopped on [completeOperation].
      */
+    @Synchronized
     fun saveOperation(
-        context: WsContext,
+        session: Session,
         operationMessage: SubscriptionOperationMessage,
         subscription: Job,
     ) {
-        val id = operationMessage.id
-        if (id != null) {
-            activeOperations[id] = subscription
-            sessionToOperationId.getOrPut(context.sessionId()) { CopyOnWriteArrayList() } += id
+        val id = operationMessage.id ?: return
+        if (session.isOpen) {
+            activeOperations.getOrPut(session) { mutableMapOf() }[id] = subscription
+        } else {
+            subscription.cancel()
         }
     }
 
-    /**
-     * Send the [GQL_COMPLETE] message.
-     * This can happen when the publisher finishes or if the client manually sends the stop message.
-     */
-    fun completeOperation(operationMessage: SubscriptionOperationMessage): Flow<SubscriptionOperationMessage> {
-        return getCompleteMessage()
-            .onCompletion { removeActiveOperation(operationMessage.id ?: return@onCompletion) }
-    }
-
-    private fun getCompleteMessage(): Flow<SubscriptionOperationMessage> = emptyFlow()
-
-    /**
-     * Remove active running subscription from the cache and cancel if needed
-     */
-    private fun removeActiveOperation(id: String) {
-        activeOperations.remove(id)?.cancel()
+    fun completeOperation(
+        session: Session,
+        operationMessage: SubscriptionOperationMessage,
+    ) {
+        val operation = synchronized(this) { activeOperations[session]?.remove(operationMessage.id) }
+        operation?.cancel()
     }
 
     /**
@@ -87,15 +74,22 @@ internal class ApolloSubscriptionSessionState {
         context: WsContext,
         code: CloseStatus,
     ) {
-        sessionToOperationId.remove(context.sessionId())?.forEach {
-            removeActiveOperation(it)
-        }
-        cachedGraphQLContext.remove(context.sessionId())
+        releaseSession(context.session)
         context.closeSession(code)
     }
 
-    /**
-     * Looks up the operation for the client, to check if it already exists
-     */
-    fun doesOperationExist(operationMessage: SubscriptionOperationMessage): Boolean = activeOperations.containsKey(operationMessage.id)
+    fun releaseSession(session: Session) {
+        val operations =
+            synchronized(this) {
+                cachedGraphQLContext.remove(session)
+                activeOperations.remove(session)
+            }
+        operations?.values?.forEach { it.cancel() }
+    }
+
+    @Synchronized
+    fun doesOperationExist(
+        session: Session,
+        operationMessage: SubscriptionOperationMessage,
+    ): Boolean = activeOperations[session]?.containsKey(operationMessage.id) == true
 }

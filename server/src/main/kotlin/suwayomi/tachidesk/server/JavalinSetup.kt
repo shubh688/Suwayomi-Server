@@ -48,6 +48,7 @@ import suwayomi.tachidesk.opds.OpdsAPI
 import suwayomi.tachidesk.server.user.ForbiddenException
 import suwayomi.tachidesk.server.user.UnauthorizedException
 import suwayomi.tachidesk.server.user.UserType
+import suwayomi.tachidesk.server.user.UserWebSockets
 import suwayomi.tachidesk.server.user.getUserFromContext
 import suwayomi.tachidesk.server.user.getUserFromWsContext
 import suwayomi.tachidesk.server.util.Browser
@@ -334,8 +335,10 @@ object JavalinSetup {
 
         wsBefore {
             it.onConnect { ctx ->
-                ctx.setAttribute(Attribute.TachideskUser, runBlocking { getUserFromWsContext(ctx) })
+                val user = runBlocking { getUserFromWsContext(ctx) }
+                ctx.setAttribute(Attribute.TachideskUser, if (UserWebSockets.register(ctx.session, user)) user else UserType.Visitor)
             }
+            it.onClose { ctx -> UserWebSockets.unregister(ctx.session) }
         }
 
         defineExceptionHandlers()
