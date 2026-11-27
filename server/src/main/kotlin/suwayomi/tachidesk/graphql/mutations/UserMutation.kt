@@ -5,6 +5,7 @@ package suwayomi.tachidesk.graphql.mutations
 import com.expediagroup.graphql.generator.annotations.GraphQLDescription
 import com.expediagroup.graphql.generator.annotations.GraphQLIgnore
 import graphql.schema.DataFetchingEnvironment
+import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.lowerCase
 import org.jetbrains.exposed.v1.jdbc.batchInsert
@@ -17,14 +18,18 @@ import org.jetbrains.exposed.v1.jdbc.update
 import suwayomi.tachidesk.global.impl.util.Bcrypt
 import suwayomi.tachidesk.global.impl.util.Jwt
 import suwayomi.tachidesk.global.model.table.UserAccountTable
+import suwayomi.tachidesk.global.model.table.UserCodeTable
 import suwayomi.tachidesk.global.model.table.UserPermissionsTable
 import suwayomi.tachidesk.global.model.table.UserRolesTable
 import suwayomi.tachidesk.graphql.directives.RequireAuth
 import suwayomi.tachidesk.graphql.directives.RequirePermissions
 import suwayomi.tachidesk.graphql.server.getAttribute
+import suwayomi.tachidesk.manga.impl.download.DownloadManager
 import suwayomi.tachidesk.manga.impl.util.lang.isNotEmpty
+import suwayomi.tachidesk.manga.model.table.ChapterUserTable
 import suwayomi.tachidesk.server.JavalinSetup.Attribute
 import suwayomi.tachidesk.server.JavalinSetup.future
+import suwayomi.tachidesk.server.settings.UserSettings
 import suwayomi.tachidesk.server.user.SessionVersion
 import suwayomi.tachidesk.server.user.UserCodeService
 import suwayomi.tachidesk.server.user.UserPermission
@@ -317,6 +322,7 @@ class UserMutation {
             UserAccountTable
                 .selectAll()
                 .where { UserAccountTable.id eq userId }
+                .forUpdate()
                 .firstOrNull()
                 ?: throw IllegalArgumentException("user $userId not found")
 
@@ -352,6 +358,63 @@ class UserMutation {
             clientMutationId = clientMutationId,
             user = user,
         )
+    }
+
+    data class DeleteUserInput(
+        val clientMutationId: String? = null,
+        val userId: Int,
+    )
+
+    data class DeleteUserPayload(
+        val clientMutationId: String?,
+    )
+
+    @GraphQLDescription("Permanently deletes a user account and its per-user data.")
+    @RequireAuth
+    @RequirePermissions(UserPermission.MANAGE_USERS)
+    fun deleteUser(
+        @GraphQLIgnore
+        userId: Int,
+        @GraphQLIgnore
+        role: List<UserRole>,
+        input: DeleteUserInput,
+    ): DeleteUserPayload {
+        val targetId = input.userId
+        require(targetId != 1) { "The built-in admin user cannot be deleted" }
+        require(targetId != userId) { "You cannot delete your own account" }
+
+        val requestedChapters =
+            transaction {
+                UserAccountTable
+                    .select(UserAccountTable.id)
+                    .where { UserAccountTable.id eq targetId }
+                    .forUpdate()
+                    .singleOrNull() ?: throw IllegalArgumentException("User $targetId not found")
+
+                if (UserRole.ADMIN !in role) {
+                    val adminRole =
+                        UserRolesTable.select(UserRolesTable.role).where {
+                            (UserRolesTable.user eq targetId) and (UserRolesTable.role eq UserRole.ADMIN.name)
+                        }
+                    require(adminRole.empty()) { "Only administrators can delete another administrator" }
+                }
+
+                val chapters =
+                    ChapterUserTable
+                        .select(ChapterUserTable.chapter)
+                        .where { (ChapterUserTable.user eq targetId) and (ChapterUserTable.isDownloadRequested eq true) }
+                        .map { it[ChapterUserTable.chapter].value }
+
+                // Account-owned rows cascade. Codes issued for others also reference the issuer.
+                UserCodeTable.deleteWhere { UserCodeTable.createdBy eq targetId }
+                UserAccountTable.deleteWhere { UserAccountTable.id eq targetId }
+                chapters
+            }
+
+        SessionVersion.invalidate(targetId)
+        UserSettings.evict(targetId)
+        if (requestedChapters.isNotEmpty()) DownloadManager.dequeue(targetId, requestedChapters)
+        return DeleteUserPayload(input.clientMutationId)
     }
 
     data class SetPasswordInput(

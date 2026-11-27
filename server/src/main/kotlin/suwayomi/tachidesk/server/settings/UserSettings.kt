@@ -28,6 +28,10 @@ object UserSettings {
 
     private val cache = ConcurrentHashMap<String, Entry<*>>()
 
+    fun evict(userId: Int) {
+        cache.keys.removeIf { it.startsWith("$userId:") }
+    }
+
     private fun cacheKey(
         userId: Int,
         key: String,

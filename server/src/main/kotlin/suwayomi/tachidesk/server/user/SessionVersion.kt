@@ -7,6 +7,7 @@ package suwayomi.tachidesk.server.user
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import com.auth0.jwt.exceptions.JWTVerificationException
 import io.github.reactivecircus.cache4k.Cache
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.plus
@@ -29,15 +30,22 @@ object SessionVersion {
             .maximumCacheSize(1024)
             .build()
 
-    suspend fun current(userId: Int): Int =
-        cache.get(userId) {
-            transaction {
+    fun current(userId: Int): Int {
+        cache.get(userId)?.let { return it }
+        // Serialize cache fills with invalidation so an in-flight lookup cannot restore a revoked version.
+        return synchronized(cache) {
+            cache.get(userId) ?: transaction {
                 UserAccountTable
                     .selectAll()
                     .where { UserAccountTable.id eq userId }
-                    .first()[UserAccountTable.sessionVersion]
-            }
+                    .singleOrNull()?.get(UserAccountTable.sessionVersion) ?: throw JWTVerificationException("Account no longer exists")
+            }.also { cache.put(userId, it) }
         }
+    }
+
+    fun invalidate(userId: Int) {
+        synchronized(cache) { cache.invalidate(userId) }
+    }
 
     fun bump(userId: Int) {
         transaction {
@@ -46,6 +54,6 @@ object SessionVersion {
                     it[UserAccountTable.sessionVersion] = UserAccountTable.sessionVersion + 1
                 }
         }
-        cache.invalidate(userId)
+        invalidate(userId)
     }
 }
